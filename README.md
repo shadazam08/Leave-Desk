@@ -3078,3 +3078,62 @@ order by p.username;
 1. **App Builder → Application 107 → Page 1: Home → ▶ Run Page** click kijiye. DEV se dashboard par Team approvals dikhna chahiye.
 2. App ka **runtime URL** Incognito ya InPrivate window mein kholiye. Agar URL mein session parameter hai, use hata kar open kijiye. `EMP_TEST` se sign in kijiye.
 3. `EMP_TEST` ke dashboard par **Annual leave 18, Sick leave 10** aur **Personal leave 6** days available dikhne chahiye.
+
+---
+
+## Step 12A — Test dates nikaaliye
+
+**SQL Workshop → SQL Commands** mein schema `DEV` rakhiye. Ye query paste karke Run kijiye.
+
+```bash
+select to_char(trunc(holiday_date, 'IW'), 'YYYY-MM-DD') as start_date,
+       to_char(holiday_date, 'YYYY-MM-DD') as test_holiday,
+       to_char(trunc(holiday_date, 'IW') + 4, 'YYYY-MM-DD') as end_date
+from la_holidays
+where holiday_name = 'Staging Wednesday holiday';
+```
+
+Query se Monday aur Friday ki dates milengi. Beech ka Wednesday test holiday hai, isliye request **4 working days** ki hogi.
+
+---
+
+## Step 12B — EMP_TEST se leave submit kijiye
+
+1. Employee dashboard par **Request leave** click kijiye.
+2. **Leave type** mein **Annual leave** select kijiye.
+3. **Start date** aur **End date** mein SQL result ki dates select kijiye.
+4. **Reason** mein `Annual leave workflow test` likhiye. Date preview **4 days of leave** dikhaye, phir Submit request click kijiye.
+5. **My requests** mein status **Pending** check kijiye. Annual leave card par `14 available, 4 reserved, 0 used` dikhna chahiye.
+
+---
+
+## Step 12C — DEV se approve kijiye
+
+1. Doosre browser session mein **Application 107** ka runtime page `DEV` se kholiye.
+2. Left sidebar mein **Team approvals** click kijiye. Agar page pehle se khula tha, refresh kijiye.
+3. `EMP_TEST` ki Annual leave request ke saamne `Review` click kijiye.
+4. **Approve** click kijiye. Request pending queue se hat jaani chahiye.
+5. `EMP_TEST` ka page refresh kijiye. `My requests` mein `Approved` aur Annual leave card par `14 available, 0 reserved, 4 used` dikhna chahiye.
+
+---
+
+### Step 12D — Audit history verify kijiye
+
+**SQL Workshop → SQL Commands** mein ye query run kijiye.
+
+```bash
+select r.request_id,
+       r.status as current_status,
+       e.old_status,
+       e.new_status,
+       actor.username as action_by
+from la_requests r
+join la_request_events e on e.request_id = r.request_id
+join la_people employee on employee.person_id = r.person_id
+join la_people actor on actor.person_id = e.actor_id
+where employee.username = 'EMP_TEST'
+  and r.reason = 'Annual leave workflow test'
+order by e.event_id;
+```
+
+**Expected**: Ek hi `REQUEST_ID` ki do rows aayengi. Pehli `PENDING` by `EMP_TEST`, doosri `APPROVED` by `DEV`.
