@@ -1,0 +1,549 @@
+(function () {
+  'use strict';
+
+  const statuses = {
+    PENDING: 'Pending',
+    APPROVED: 'Approved',
+    REJECTED: 'Rejected',
+    CANCELLED: 'Cancelled'
+  };
+  const roles = { EMPLOYEE: 'Employee', MANAGER: 'Manager', HR_ADMIN: 'HR administrator' };
+  const views = { overview: 'Overview', requests: 'My requests', approvals: 'Team approvals', balances: 'My balances' };
+  const dateFormat = new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC'
+  });
+  const countFormat = new Intl.NumberFormat('en-IN');
+  const balanceIcons = [
+    [
+      ['circle', { cx: 12, cy: 12, r: 4 }],
+      ['path', { d: 'M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42' }]
+    ],
+    [
+      ['rect', { x: 3, y: 5, width: 18, height: 16, rx: 3 }],
+      ['path', { d: 'M8 3v4m8-4v4M3 10h18m-9 3v5m-2.5-2.5h5' }]
+    ],
+    [
+      ['path', { d: 'M12 22s7-3 7-10V6l-7-3-7 3v6c0 7 7 10 7 10Z' }],
+      ['path', { d: 'm9 12 2 2 4-4' }]
+    ]
+  ];
+
+  function create(tag, className, value) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (value !== undefined) element.textContent = value;
+    return element;
+  }
+
+  function svgElement(tag, attributes) {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, value));
+    return element;
+  }
+
+  function balanceIcon(index) {
+    const icon = svgElement('svg', {
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.7',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true'
+    });
+    icon.append(...balanceIcons[index % balanceIcons.length].map(
+      ([tag, attributes]) => svgElement(tag, attributes)
+    ));
+    return icon;
+  }
+
+  function formatDate(value) {
+    const date = new Date(value + 'T00:00:00Z');
+    return Number.isNaN(date.getTime()) ? '—' : dateFormat.format(date);
+  }
+
+  function formatRange(start, end) {
+    if (start === end) return formatDate(start);
+    if (start && end && start.slice(0, 7) === end.slice(0, 7)) {
+      return Number(start.slice(-2)) + '–' + formatDate(end);
+    }
+    return formatDate(start) + ' – ' + formatDate(end);
+  }
+
+  function formatDays(value) {
+    const days = Number(value);
+    return countFormat.format(days) + (days === 1 ? ' day' : ' days');
+  }
+
+  function statusBadge(value) {
+    const label = create('span', 'leave-badge', statuses[value] || 'Unknown');
+    label.dataset.status = value;
+    return label;
+  }
+
+  function requestError(error) {
+    return error instanceof Error ? error.message : 'Unable to connect. Please try again.';
+  }
+
+  function apexTransport(action, args) {
+    if (!window.apex || !window.apex.server || !window.apex.server.process) {
+      return Promise.reject(new Error('The APEX connection is unavailable. Reload the page.'));
+    }
+
+    return new Promise(function (resolve, reject) {
+      window.apex.server.process('LEAVE_API', { x01: action, ...args }, {
+        dataType: 'json',
+        success(result) {
+          if (result && result.ok === true) {
+            resolve(result);
+          } else {
+            reject(new Error(result && typeof result.message === 'string'
+              ? result.message
+              : 'The server could not complete this request.'));
+          }
+        },
+        error() {
+          reject(new Error('The server did not respond. Check your connection or sign in again.'));
+        }
+      });
+    });
+  }
+
+  function init(app) {
+    const find = (selector) => app.querySelector(selector);
+    const all = (selector) => Array.from(app.querySelectorAll(selector));
+    const request = apexTransport;
+    const requestDialog = find('[data-request-dialog]');
+    const detailDialog = find('[data-detail-dialog]');
+    const typeField = find('[data-leave-type]');
+    const startField = find('[data-start-date]');
+    const endField = find('[data-end-date]');
+    const reasonField = find('[data-reason]');
+    const reviewField = find('[data-review-note]');
+    const yearFilter = find('[data-year-filter]');
+    const state = {
+      view: 'overview',
+      data: null,
+      ready: false,
+      dashboardVersion: 0,
+      busyDialog: null,
+      dateVersion: 0,
+      detail: null,
+      dialogTrigger: null
+    };
+
+    function displayMessage(element, message) {
+      element.textContent = message || '';
+      element.hidden = !message;
+    }
+
+    function showNotification(message, tone = 'success') {
+      const notification = find('[data-notification]');
+      notification.dataset.tone = tone;
+      displayMessage(notification, message);
+    }
+
+    function canReview() {
+      return state.data && ['MANAGER', 'HR_ADMIN'].includes(state.data.currentUser.role);
+    }
+
+    function activeHeading() {
+      return find('[data-section="' + state.view + '"] h1');
+    }
+
+    function openView(view, moveFocus) {
+      if (!Object.hasOwn(views, view) || (view === 'approvals' && !canReview())) return;
+
+      state.view = view;
+      all('[data-section]').forEach((section) => {
+        section.hidden = section.dataset.section !== view;
+      });
+      all('.leave-nav [data-view]').forEach((button) => {
+        if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+      find('[data-breadcrumb]').textContent = views[view];
+      if (moveFocus) activeHeading().focus();
+    }
+
+    function balanceCard(balance, index) {
+      const card = create('article', 'leave-balance-card');
+      const header = create('div', 'leave-balance-top');
+      const icon = create('span', 'leave-type-icon');
+      icon.append(balanceIcon(index));
+      header.append(create('h3', '', balance.name), icon);
+
+      const amount = create('div', 'leave-balance-amount');
+      amount.append(
+        create('strong', '', countFormat.format(balance.available)),
+        create('span', '', Number(balance.available) === 1 ? 'day available' : 'days available')
+      );
+
+      const progress = create('progress', 'leave-progress');
+      progress.max = Math.max(1, Number(balance.allowance));
+      progress.value = Number(balance.pending) + Number(balance.used);
+      progress.setAttribute('aria-label', 'Used and reserved ' + balance.name + ' days');
+
+      const caption = create('p', 'leave-balance-detail');
+      caption.append(
+        create('span', '', countFormat.format(balance.used) + ' used'),
+        create('span', '', countFormat.format(balance.pending) + ' reserved'),
+        create('span', '', countFormat.format(balance.allowance) + ' allocated')
+      );
+      card.append(header, amount, progress, caption);
+      return card;
+    }
+
+    function renderBalances() {
+      const years = Array.from(new Set([
+        Number(state.data.year),
+        ...state.data.balances.map((balance) => Number(balance.year))
+      ])).sort((left, right) => left - right);
+      const previousYear = Number(yearFilter.value) || Number(state.data.year);
+      yearFilter.replaceChildren(...years.map((year) => new Option(year, year)));
+      yearFilter.value = years.includes(previousYear) ? previousYear : state.data.year;
+      find('[data-balance-year]').textContent = String(state.data.year);
+
+      [
+        [find('[data-overview-balances]'), Number(state.data.year)],
+        [find('[data-all-balances]'), Number(yearFilter.value)]
+      ].forEach(([target, year]) => {
+        const balances = state.data.balances.filter((balance) => Number(balance.year) === year);
+        const cards = balances.map(balanceCard);
+        target.replaceChildren(...(cards.length
+          ? cards
+          : [create('p', 'leave-empty', 'No leave balances are configured for ' + year + '.')]));
+      });
+    }
+
+    function rowFor(item, kind) {
+      const row = document.createElement('tr');
+      const type = create('td', 'leave-row-primary', item.type);
+      const dates = create('td', '', formatRange(item.startDate, item.endDate));
+      const days = create('td', '', countFormat.format(item.days));
+      const status = document.createElement('td');
+      status.append(statusBadge(item.status));
+
+      const action = create('td', 'leave-row-action');
+      const button = create('button', 'leave-button leave-button-quiet', kind === 'team' ? 'Review' : 'Details');
+      button.type = 'button';
+      button.dataset.openDetail = kind;
+      button.dataset.requestId = item.id;
+      button.setAttribute('aria-label', (kind === 'team' ? 'Review request ' : 'View request ') + item.id);
+      action.append(button);
+
+      if (kind === 'team') row.append(create('td', 'leave-row-primary', item.employee));
+      row.append(type, dates, days, status, action);
+      return row;
+    }
+
+    function renderRows(target, empty, items, kind) {
+      target.replaceChildren(...items.map((item) => rowFor(item, kind)));
+      empty.hidden = items.length !== 0;
+    }
+
+    function renderDashboard() {
+      const data = state.data;
+      const name = data.currentUser.name;
+      find('[data-user-name]').textContent = name;
+      find('[data-avatar]').textContent = name.trim().split(/\s+/).slice(0, 2)
+        .map((part) => Array.from(part)[0]).join('').toUpperCase();
+      find('[data-user-role]').textContent = roles[data.currentUser.role] || data.currentUser.role;
+      find('[data-sidebar-user]').hidden = false;
+      find('[data-today]').textContent = formatDate(data.today);
+      all('[data-team-only]').forEach((item) => { item.hidden = !canReview(); });
+
+      const queueCount = find('[data-team-count]');
+      const total = Number(data.teamCount ?? data.team.length);
+      queueCount.textContent = countFormat.format(total) + (data.teamHasMore && data.teamCount == null ? '+' : '');
+      queueCount.hidden = !total;
+
+      if (state.view === 'approvals' && !canReview()) openView('overview', true);
+      all('[data-new-request]').forEach((button) => { button.disabled = data.leaveTypes.length === 0; });
+      renderBalances();
+      renderRows(find('[data-recent-rows]'), find('[data-recent-empty]'), data.requests.slice(0, 5), 'requests');
+      renderRows(find('[data-request-rows]'), find('[data-request-empty]'), data.requests, 'requests');
+      renderRows(find('[data-team-rows]'), find('[data-team-empty]'), data.team, 'team');
+      find('[data-more="requests"]').hidden = !data.requestsHasMore;
+      find('[data-more="team"]').hidden = !data.teamHasMore;
+    }
+
+    async function loadDashboard() {
+      const version = ++state.dashboardVersion;
+      state.ready = false;
+      all('[data-new-request]').forEach((button) => { button.disabled = true; });
+      find('[data-loading]').hidden = false;
+      find('[data-load-error]').hidden = true;
+
+      try {
+        const data = await request('dashboard');
+        if (version !== state.dashboardVersion) return;
+        state.data = data;
+        renderDashboard();
+        state.ready = true;
+      } catch (error) {
+        if (version !== state.dashboardVersion) return;
+        find('[data-load-error-message]').textContent = requestError(error);
+        find('[data-load-error]').hidden = false;
+      } finally {
+        if (version === state.dashboardVersion) find('[data-loading]').hidden = true;
+      }
+    }
+
+    async function loadMore(button) {
+      if (!state.ready || button.disabled) return;
+      const kind = button.dataset.more;
+      const current = state.data[kind];
+      const version = state.dashboardVersion;
+      const previousText = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Loading…';
+
+      try {
+        const next = await request('list', { x02: kind, x03: current.at(-1)?.id || 0 });
+        if (version !== state.dashboardVersion) return;
+
+        const lastRow = find(kind === 'requests' ? '[data-request-rows]' : '[data-team-rows]');
+        lastRow.append(...next.items.map((item) => rowFor(item, kind)));
+        state.data[kind] = current.concat(next.items);
+        state.data[kind + 'HasMore'] = next.hasMore;
+        button.hidden = !next.hasMore;
+
+        if (next.items.length) {
+          lastRow.querySelector('[data-request-id="' + Number(next.items[0].id) + '"]')?.focus();
+        } else if (button.hidden) {
+          activeHeading().focus();
+        }
+      } catch (error) {
+        if (version === state.dashboardVersion) showNotification(requestError(error), 'error');
+      } finally {
+        button.disabled = false;
+        button.textContent = previousText;
+      }
+    }
+
+    function showDialog(dialog, trigger) {
+      state.dialogTrigger = trigger;
+      dialog.showModal();
+    }
+
+    function openRequest(trigger) {
+      if (!state.ready || trigger.disabled) return;
+
+      typeField.replaceChildren(
+        new Option('Select a leave type', ''),
+        ...state.data.leaveTypes.map((type) => new Option(type.name, type.id))
+      );
+      typeField.value = '';
+      startField.value = '';
+      endField.value = '';
+      reasonField.value = '';
+      displayMessage(find('[data-request-error]'));
+      updateDays();
+      showDialog(requestDialog, trigger);
+      typeField.focus();
+    }
+
+    async function updateDays() {
+      const revision = ++state.dateVersion;
+      const preview = find('[data-date-preview]');
+      const start = startField.value;
+      const end = endField.value;
+      endField.min = start;
+
+      if (!start || !end) {
+        preview.textContent = 'Working days will appear after you choose both dates.';
+        return;
+      }
+
+      if (end < start) {
+        preview.textContent = 'Choose an end date on or after the start date.';
+        return;
+      }
+
+      if (start.slice(0, 4) !== end.slice(0, 4)) {
+        preview.textContent = 'Choose dates in the same calendar year.';
+        return;
+      }
+
+      preview.textContent = 'Counting working days…';
+      try {
+        const result = await request('days', { x03: start, x04: end });
+        if (revision !== state.dateVersion) return;
+        preview.textContent = formatDays(result.days) + ' of leave';
+      } catch (error) {
+        if (revision === state.dateVersion) preview.textContent = requestError(error);
+      }
+    }
+
+    function renderDetail(item) {
+      const list = find('[data-detail-list]');
+      const terms = [
+        ['Status', statusBadge(item.status)],
+        ['Dates', formatRange(item.startDate, item.endDate)],
+        ['Working days', formatDays(item.days)],
+        ['Submitted', item.submittedAt ? formatDate(item.submittedAt) : '—'],
+        ['Approver', item.approver],
+        ['Reason', item.reason],
+        ['Decided', item.resolvedAt ? formatDate(item.resolvedAt) : null],
+        ['Decision note', item.resolutionNote]
+      ];
+      list.replaceChildren(...terms.filter((pair) => pair[1]).map(([label, value]) => {
+        const itemWrapper = create('div', ['Reason', 'Decision note'].includes(label) ? 'leave-detail-long' : '');
+        const description = document.createElement('dd');
+        description.append(value);
+        itemWrapper.append(create('dt', '', label), description);
+        return itemWrapper;
+      }));
+    }
+
+    function openDetails(trigger) {
+      if (!state.ready) return;
+      const kind = trigger.dataset.openDetail;
+      const item = state.data[kind].find((entry) => String(entry.id) === trigger.dataset.requestId);
+      if (!item) return;
+
+      state.detail = { kind, item, cancelArmed: false };
+      find('#leave-detail-title').textContent = item.type;
+      find('[data-detail-subtitle]').textContent =
+        [item.employee, 'Request #' + item.id].filter(Boolean).join(' · ');
+      renderDetail(item);
+
+      const canDecide = kind === 'team' && canReview() && item.status === 'PENDING';
+      const canCancel = kind === 'requests' && item.status === 'PENDING';
+      reviewField.value = '';
+      find('[data-review-field]').hidden = !canDecide;
+      find('[data-approve-request]').hidden = !canDecide;
+      find('[data-reject-request]').hidden = !canDecide;
+
+      const cancelButton = find('[data-cancel-request]');
+      cancelButton.hidden = !canCancel;
+      cancelButton.textContent = 'Cancel request';
+      displayMessage(find('[data-detail-error]'));
+      showDialog(detailDialog, trigger);
+      detailDialog.querySelector('.leave-dialog-close').focus();
+    }
+
+    function lockDialog(dialog, locked) {
+      state.busyDialog = locked ? dialog : null;
+      dialog.querySelectorAll('button, input, select, textarea').forEach((control) => {
+        control.disabled = locked;
+      });
+    }
+
+    async function save(dialog, errorNode, action, args, successMessage) {
+      if (state.busyDialog || !state.ready) return;
+      lockDialog(dialog, true);
+      displayMessage(errorNode);
+
+      try {
+        await request(action, args);
+      } catch (error) {
+        displayMessage(errorNode, requestError(error));
+        lockDialog(dialog, false);
+        return;
+      }
+
+      lockDialog(dialog, false);
+      dialog.close();
+      showNotification(successMessage);
+      await loadDashboard();
+      if (document.activeElement === document.body) activeHeading().focus();
+    }
+
+    function submitRequest() {
+      if (![typeField, startField, endField, reasonField].every((field) => field.reportValidity())) return;
+
+      const reason = reasonField.value.trim();
+      const error = find('[data-request-error]');
+      if (!reason) {
+        displayMessage(error, 'Enter a reason for your request.');
+        reasonField.focus();
+        return;
+      }
+
+      save(requestDialog, error, 'submit', {
+        x02: typeField.value, x03: startField.value, x04: endField.value, x05: reason
+      }, 'Leave request submitted.');
+    }
+
+    function decideRequest(decision) {
+      if (!state.detail) return;
+      const note = reviewField.value.trim();
+      const error = find('[data-detail-error]');
+
+      if (decision === 'REJECT' && !note) {
+        displayMessage(error, 'Enter a note before rejecting this request.');
+        reviewField.focus();
+        return;
+      }
+
+      save(detailDialog, error, 'decide', {
+        x02: state.detail.item.id, x03: decision, x04: note
+      }, decision === 'APPROVE' ? 'Leave request approved.' : 'Leave request rejected.');
+    }
+
+    function cancelRequest(button) {
+      if (!state.detail) return;
+
+      if (!state.detail.cancelArmed) {
+        state.detail.cancelArmed = true;
+        button.textContent = 'Confirm cancellation';
+        find('[data-detail-subtitle]').textContent = 'Cancelling releases the reserved leave days.';
+        return;
+      }
+
+      save(detailDialog, find('[data-detail-error]'), 'cancel',
+        { x02: state.detail.item.id }, 'Leave request cancelled.');
+    }
+
+    app.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button || !app.contains(button)) return;
+
+      if (button.hasAttribute('data-view')) openView(button.dataset.view, true);
+      if (button.hasAttribute('data-retry')) loadDashboard();
+      if (button.hasAttribute('data-more')) loadMore(button);
+      if (button.hasAttribute('data-new-request')) openRequest(button);
+      if (button.hasAttribute('data-open-detail')) openDetails(button);
+      if (button.hasAttribute('data-close-dialog')) button.closest('dialog').close();
+      if (button.hasAttribute('data-submit-request')) submitRequest();
+      if (button.hasAttribute('data-approve-request')) decideRequest('APPROVE');
+      if (button.hasAttribute('data-reject-request')) decideRequest('REJECT');
+      if (button.hasAttribute('data-cancel-request')) cancelRequest(button);
+    });
+
+    [requestDialog, detailDialog].forEach((dialog) => {
+      dialog.addEventListener('cancel', (event) => {
+        if (state.busyDialog === dialog) event.preventDefault();
+      });
+      dialog.addEventListener('close', () => {
+        state.dateVersion += 1;
+        state.detail = null;
+        if (state.dialogTrigger?.isConnected) state.dialogTrigger.focus();
+        state.dialogTrigger = null;
+      });
+    });
+
+    yearFilter.addEventListener('change', renderBalances);
+    startField.addEventListener('change', updateDays);
+    endField.addEventListener('change', updateDays);
+
+    const logout = find('[data-logout]');
+    const logoutUrl = logout.getAttribute('href');
+    if (logoutUrl && !logoutUrl.includes('&LOGOUT_URL.')) logout.hidden = false;
+
+    loadDashboard();
+  }
+
+  function start() {
+    const app = document.querySelector('[data-leave-app]');
+    if (app) init(app);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else {
+    start();
+  }
+}());
